@@ -9,6 +9,8 @@ int main() {
     registerApi(workers);
     registerHealth(probe);
     drogon::app()
+        .setDocumentRoot("/srv/wallet")
+        .setHomePage("index.html")
         .setUploadPath("/tmp/wallet-uploads")
         .addListener("0.0.0.0", 8080)
         .run();

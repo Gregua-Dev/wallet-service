@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Кошелёк · USD</title>
+  <link rel="stylesheet" href="/wallet.css">
+  <script defer src="/wallet.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <h1><svg viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 10V8Q5 6 8 6L23 3V10M8 10H27V27H8Q5 27 5 24V9"/><path d="M28 15H21a3.5 3.5 0 0 0 0 7H28Z"/></svg>Кошелёк</h1>
+  <div id="account" hidden><button id="refresh" aria-label="Обновить" title="Обновить">↻</button> <button id="logout">Выйти</button></div>
+</div></header>
+<main class="wrap">
+  <div id="message" role="status" hidden></div>
+  <form id="login" class="panel" hidden>
+    <h2>Вход в демо-кошелёк</h2>
+    <label for="token">Демо-токен</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <button class="primary">Войти</button>
+  </form>
+  <div id="dashboard" hidden>
+    <div class="column">
+      <section class="panel funds">
+        <div class="balance">
+          <h2>Доступный баланс</h2>
+          <strong id="balance" aria-live="polite"></strong> USD
+        </div>
+        <form id="deposit">
+          <label for="amount">Сумма пополнения, USD</label>
+          <div class="line"><input id="amount" inputmode="decimal" placeholder="0.00" required>
+            <button class="primary">Пополнить</button></div>
+        </form>
+      </section>
+      <section class="panel"><h2>Пополнения</h2><ul id="topups"></ul></section>
+    </div>
+    <div class="column">
+      <section class="panel"><h2>Заказы</h2>
+        <div class="catalog">
+          <button data-product="standard">Стандарт · $80</button>
+          <button data-product="mini">Мини · $20</button>
+        </div><ul id="orders"></ul></section>
+      <section class="panel"><h2>История операций</h2><ul id="ledger"></ul></section>
+    </div>
+  </div>
+</main>
+</body>
+</html>

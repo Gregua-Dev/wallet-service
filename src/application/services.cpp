@@ -2,27 +2,28 @@
 
 namespace wallet {
 
-std::optional<std::string> WalletService::snapshot(pqxx::connection &db, UserId user) {
+std::optional<std::string> WalletService::snapshot(pqxx::connection &db, UserId user, bool exactMoney) {
     pqxx::read_transaction tx{db};
     auto rows = tx.exec_params(R"sql(
         SELECT json_build_object(
-            'code', 'OK', 'balance_cents', balance_cents, 'currency', currency,
+            'code', 'OK', 'balance_cents', CASE WHEN $2::boolean THEN to_json(balance_cents::text) ELSE to_json(balance_cents) END, 'currency', currency,
             'orders', COALESCE((
-                SELECT json_agg(json_build_object('id', id, 'amount_cents', amount_cents,
+                SELECT json_agg(json_build_object('id', id, 'amount_cents', CASE WHEN $2::boolean THEN to_json(amount_cents::text) ELSE to_json(amount_cents) END,
                     'status', status) ORDER BY id)
                 FROM orders WHERE user_id = w.user_id), '[]'),
             'topups', COALESCE((
-                SELECT json_agg(json_build_object('id', id, 'amount_cents', amount_cents,
-                    'status', status, 'currency', currency) ORDER BY id)
+                SELECT json_agg(json_build_object('id', id, 'amount_cents', CASE WHEN $2::boolean THEN to_json(amount_cents::text) ELSE to_json(amount_cents) END,
+                    'status', status, 'currency', currency, 'created_at', created_at)
+                    ORDER BY created_at DESC NULLS LAST, id DESC)
                 FROM topups WHERE user_id = w.user_id), '[]'),
             'ledger', COALESCE((
                 SELECT json_agg(json_build_object('id', id, 'kind', kind,
-                    'delta_cents', delta_cents, 'order_id', order_id,
+                    'delta_cents', CASE WHEN $2::boolean THEN to_json(delta_cents::text) ELSE to_json(delta_cents) END, 'order_id', order_id,
                     'topup_id', topup_id, 'created_at', created_at)
                     ORDER BY created_at DESC, id DESC)
                 FROM ledger_entries WHERE user_id = w.user_id), '[]')
         ) FROM wallets w WHERE user_id = $1
-    )sql", user);
+    )sql", user, exactMoney);
     tx.commit();
     if (rows.empty()) {
         return std::nullopt;

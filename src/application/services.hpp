@@ -15,7 +15,7 @@ struct Outcome {
 
 class WalletService {
 public:
-    static std::optional<std::string> snapshot(pqxx::connection &db, UserId user);
+    static std::optional<std::string> snapshot(pqxx::connection &db, UserId user, bool exactMoney = false);
 };
 
 class OrderService {

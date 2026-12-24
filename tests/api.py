@@ -12,9 +12,11 @@ one = os.environ["DEMO_TOKEN_1"]
 two = os.environ["DEMO_TOKEN_2"]
 
 
-def request(path, token=one, body=None):
+def request(path, token=one, body=None, key=None):
     req = Request(base + "/api/" + path, data=body,
                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    if key:
+        req.add_header("Idempotency-Key", key)
     try:
         response = urlopen(req, timeout=10)
     except HTTPError as error:
@@ -46,6 +48,10 @@ def check(number, action, http, code, state, cents, token=one):
 
 initial = snapshot()
 assert initial["balance_cents"] == 10000
+status, exact = request("wallet?money=string")
+assert status == 200 and exact["balance_cents"] == "10000"
+for group, field in [("ledger", "delta_cents"), ("orders", "amount_cents"), ("topups", "amount_cents")]:
+    assert [entry[field] for entry in exact[group]] == [str(entry[field]) for entry in initial[group]]
 assert [o["id"] for o in initial["orders"]] == [101, 102, 103]
 assert len(initial["topups"]) == 1
 assert request("wallet", "invalid")[0] == 401
@@ -112,3 +118,29 @@ state = next(o["status"] for o in final["orders"] if o["id"] == 103)
 assert (race[1][0], race[1][1]["code"], state, final["balance_cents"], effects) in [
     (409, "ORDER_NOT_PAID", "PAID", 0, [-2000]),
     (200, "CANCELED", "CANCELED", 2000, [2000, -2000])]
+
+
+# Catalog creation reserves no funds and shares the normal order lifecycle.
+before = snapshot()
+product = b'{"product_id":"standard"}'
+assert request("orders", "invalid", product)[0] == 401
+for invalid in [b'{}', b'{"product_id":"other"}', b'{"product_id":"mini","amount_cents":1}']:
+    assert request("orders", body=invalid)[0] == 400
+with ThreadPoolExecutor(2) as pool:
+    created = list(pool.map(lambda data: request("orders", body=data), [product, b'{"product_id":"mini"}']))
+assert all(http == 201 and item["status"] == "CREATED" for http, item in created)
+assert [item["amount_cents"] for _, item in created] == [8000, 2000]
+assert len({item["id"] for _, item in created if item["id"] > 203}) == 2
+after = snapshot()
+assert after["balance_cents"] == before["balance_cents"] and after["ledger"] == before["ledger"]
+assert len(after["orders"]) == len(before["orders"]) + 2
+assert order(created[0][1]["id"], "pay", two)[0] == 404
+key = "retry-order"
+status, item = request("orders", body=product, key=key)
+assert status == 201
+assert request("orders", body=product, key=key) == (200, item)
+assert request("orders", body=b'{"product_id":"mini"}', key=key)[0] == 409
+assert request("orders", two, product, key)[0] == 201
+assert len(snapshot()["orders"]) == len(after["orders"]) + 1
+assert snapshot()["ledger"] == before["ledger"]
+print("catalog: concurrent creation, owner, prices, retry and ledger verified")

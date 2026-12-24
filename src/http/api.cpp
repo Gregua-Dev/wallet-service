@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "application/webhook.hpp"
 #include "application/services.hpp"
 #include <drogon/HttpAppFramework.h>
 #include <charconv>
@@ -51,22 +52,16 @@ HttpResponsePtr error(HttpStatusCode status, const char *code) {
 }
 
 template<class Operation>
-void dispatch(ApiWorkers &workers, const Sessions &sessions, const HttpRequestPtr &request,
-              Reply reply, Operation operation) {
-    const auto user = sessions.identify(request);
-    if (!user) {
-        reply(error(k401Unauthorized, "UNAUTHORIZED"));
-        return;
-    }
+void databaseTask(ApiWorkers &workers, Reply reply, Operation operation) {
     if (!workers.slots.try_acquire()) {
         reply(error(k503ServiceUnavailable, "DB_BUSY"));
         return;
     }
-    workers.queue.runTaskInQueue([&workers, user = *user, reply = std::move(reply), operation] {
+    workers.queue.runTaskInQueue([&workers, reply = std::move(reply), operation] {
         HttpResponsePtr response;
         try {
             pqxx::connection db{"connect_timeout=2 options='-c statement_timeout=5000'"};
-            response = operation(db, user);
+            response = operation(db);
         } catch (const pqxx::in_doubt_error &) {
             response = error(k503ServiceUnavailable, "COMMIT_UNKNOWN_RECHECK_WALLET");
         } catch (const pqxx::broken_connection &) {
@@ -83,6 +78,43 @@ void dispatch(ApiWorkers &workers, const Sessions &sessions, const HttpRequestPt
     });
 }
 
+template<class Operation>
+void dispatch(ApiWorkers &workers, const Sessions &sessions, const HttpRequestPtr &request,
+              Reply reply, Operation operation) {
+    const auto user = sessions.identify(request);
+    if (!user) {
+        reply(error(k401Unauthorized, "UNAUTHORIZED"));
+        return;
+    }
+    databaseTask(workers, std::move(reply), [operation, user = *user](pqxx::connection &db) {
+        return operation(db, user);
+    });
+}
+
+void registerWebhook(ApiWorkers &workers) {
+    app().registerHandler("/api/webhooks/stripe",
+        [&workers, secret = variable("WEBHOOK_SECRET")](const HttpRequestPtr &request, Reply &&reply) {
+            auto body = request->body();
+            if (!verifySignature(request->getHeader("stripe-signature"), body, secret)) {
+                return reply(error(k400BadRequest, "INVALID_SIGNATURE"));
+            }
+            auto event = parseEvent(body);
+            if (!event) return reply(error(k400BadRequest, "INVALID_EVENT"));
+            databaseTask(workers, std::move(reply), [event = *event](pqxx::connection &db) {
+                switch (applyEvent(db, event)) {
+                case Delivery::Unlinked: return error(k503ServiceUnavailable, "SESSION_NOT_LINKED");
+                case Delivery::Mismatch: return error(k400BadRequest, "AMOUNT_MISMATCH");
+                case Delivery::EventCollision: return error(k409Conflict, "EVENT_ID_CONFLICT");
+                case Delivery::Conflict:
+                    LOG_WARN << "Contradictory terminal event " << event.id << " session " << event.session;
+                    return json(k200OK, R"({"code":"TERMINAL_CONFLICT"})");
+                case Delivery::Accepted: return json(k200OK, R"({"code":"ACCEPTED"})");
+                }
+                throw std::logic_error("unknown delivery result");
+            });
+        }, {Post});
+}
+
 struct Checkout {
     std::string id;
     int amount;
@@ -91,6 +123,8 @@ struct Checkout {
 using GatewayReply = std::function<void(std::string, std::string)>;
 
 void createSession(const Checkout &checkout, GatewayReply done) {
+    auto publicUrl = variable("MOCK_PUBLIC_URL");
+    while (publicUrl.ends_with('/')) publicUrl.pop_back();
     auto client = HttpClient::newHttpClient(variable("CHECKOUT_HOST"));
     Json::Value params;
     params["amount_total"] = checkout.amount;
@@ -99,13 +133,14 @@ void createSession(const Checkout &checkout, GatewayReply done) {
     request->setMethod(Post);
     request->setPath("/v1/checkout/sessions");
     request->addHeader("Idempotency-Key", checkout.id);
-    client->sendRequest(request, [client, checkout, done](ReqResult result, const HttpResponsePtr &response) {
+    client->sendRequest(request, [client, checkout, done, publicUrl](ReqResult result, const HttpResponsePtr &response) {
         if (result == ReqResult::Ok && response->statusCode() == k200OK) {
             auto data = response->getJsonObject();
             if (data && (*data)["amount_total"] == checkout.amount && (*data)["currency"] == "usd"
                 && (*data)["id"].isString() && (*data)["url"].isString()
                 && (*data)["id"].asString().starts_with("cs_")
-                && (*data)["url"].asString().starts_with("http://localhost:8090/checkout/")) {
+                && (publicUrl.starts_with("http://") || publicUrl.starts_with("https://"))
+                && (*data)["url"].asString() == publicUrl + "/checkout/" + (*data)["id"].asString()) {
                 done((*data)["id"].asString(), (*data)["url"].asString());
                 return;
             }
@@ -116,7 +151,7 @@ void createSession(const Checkout &checkout, GatewayReply done) {
 
 HttpResponsePtr topupResponse(const pqxx::row &row) {
     Json::Value body;
-    for (auto name : {"id", "status", "currency", "provider_session_id", "checkout_url"}) {
+    for (auto name : {"id", "status", "currency", "provider_session_id", "checkout_url", "created_at"}) {
         if (!row[name].is_null()) {
             body[name] = row[name].as<std::string>();
         }
@@ -194,6 +229,51 @@ void registerTopups(ApiWorkers &workers, Sessions sessions) {
         }, {Post});
 }
 
+void registerOrderCreation(ApiWorkers &workers, Sessions sessions) {
+    drogon::app().registerHandler("/api/orders",
+        [&workers, sessions](const HttpRequestPtr &request, Reply &&reply) {
+            auto body = request->getJsonObject();
+            auto key = request->getHeader("idempotency-key");
+            if (!body || !body->isObject() || body->size() != 1 || !(*body)["product_id"].isString()
+                || key.size() > 255) {
+                return reply(error(k400BadRequest, "INVALID_ORDER"));
+            }
+            const auto product = (*body)["product_id"].asString();
+            int price;
+            if (product == "standard") price = 8000;
+            else if (product == "mini") price = 2000;
+            else return reply(error(k400BadRequest, "UNKNOWN_PRODUCT"));
+
+            dispatch(workers, sessions, request, std::move(reply),
+                [price, key](pqxx::connection &db, UserId user) {
+                    pqxx::work tx(db);
+                    auto rows = tx.exec_params(
+                        "INSERT INTO orders(user_id,amount_cents,request_key) "
+                        "SELECT user_id,$2,NULLIF($3,'') FROM wallets WHERE user_id=$1 "
+                        "ON CONFLICT (user_id,request_key) DO NOTHING RETURNING *", user, price, key);
+                    const bool created = !rows.empty();
+                    if (!created) {
+                        rows = tx.exec_params("SELECT * FROM orders WHERE user_id=$1 AND request_key=$2",
+                                              user, key);
+                    }
+                    if (rows.empty()) return error(k404NotFound, "WALLET_NOT_FOUND");
+                    auto row = rows[0];
+                    if (row["amount_cents"].as<int>() != price) {
+                        return error(k409Conflict, "PRODUCT_CONFLICT");
+                    }
+                    Json::Value result;
+                    result["id"] = Json::Int64(row["id"].as<std::int64_t>());
+                    result["amount_cents"] = price;
+                    result["status"] = row["status"].as<std::string>();
+                    tx.commit();
+                    auto response = HttpResponse::newHttpJsonResponse(result);
+                    response->setStatusCode(created ? k201Created : k200OK);
+                    response->addHeader("Cache-Control", "no-store");
+                    return response;
+                });
+        }, {Post});
+}
+
 void registerAction(ApiWorkers &workers, const Sessions &sessions, Action action,
                     const std::string &path) {
     drogon::app().registerHandler(path,
@@ -227,6 +307,7 @@ void registerAction(ApiWorkers &workers, const Sessions &sessions, Action action
 } // namespace
 
 void registerApi(ApiWorkers &workers) {
+    registerWebhook(workers);
     Sessions sessions{variable("DEMO_TOKEN_1"), variable("DEMO_TOKEN_2")};
     if (!sessions.first.empty() && sessions.first == sessions.second) {
         throw std::invalid_argument("demo tokens must differ");
@@ -234,13 +315,14 @@ void registerApi(ApiWorkers &workers) {
     drogon::app().registerHandler("/api/wallet",
         [&workers, sessions](const HttpRequestPtr &request, Reply &&reply) {
             dispatch(workers, sessions, request, std::move(reply),
-                [](pqxx::connection &db, UserId user) {
-                    auto snapshot = WalletService::snapshot(db, user);
+                [exactMoney = request->getParameter("money") == "string"](pqxx::connection &db, UserId user) {
+                    auto snapshot = WalletService::snapshot(db, user, exactMoney);
                     return snapshot ? json(k200OK, std::move(*snapshot))
                                     : error(k404NotFound, "WALLET_NOT_FOUND");
                 });
         }, {Get});
     registerTopups(workers, sessions);
+    registerOrderCreation(workers, sessions);
     registerAction(workers, sessions, Action::Pay, "/api/orders/{1}/pay");
     registerAction(workers, sessions, Action::Cancel, "/api/orders/{1}/cancel");
 }

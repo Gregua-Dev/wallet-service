@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stripe Mock · Оператор</title>
+<style>
+* { box-sizing:border-box }
+body { margin:32px auto; padding:0 16px; max-width:860px; color:#15253a; background:#f3f5f8; font:15px/1.5 system-ui }
+header,section,form { display:flex; flex-wrap:wrap; gap:10px; align-items:center }
+h1 { font-size:22px; margin-right:auto }
+article,form { background:white; padding:18px; border:1px solid #dae1eb; border-radius:14px; margin:12px 0 }
+form { max-width:440px; margin:10vh auto }
+input,button,select { font:inherit; border:1px solid #ccd6e0; padding:10px; border-radius:8px; background:white }
+button { cursor:pointer; font-weight:600 }
+button:disabled { opacity:.55; cursor:wait }
+input { flex:1; min-width:140px }
+label { width:100% }
+.primary { background:#006a59; color:white; border-color:#006a59 }
+.failure,.error { color:#a12525 }
+.success { color:#006a59 }
+.pending { color:#865400 }
+b { font-size:19px; margin-right:auto }
+small { color:#56677b; display:block; overflow-wrap:anywhere; margin:6px 0 }
+details { border-top:1px solid #dee5ec; margin-top:12px; padding-top:10px }
+summary { cursor:pointer }
+details section { margin-top:12px; justify-content:space-between }
+[hidden] { display:none }
+</style>
+<header><h1>Stripe Mock · Оператор</h1><button id="logout" hidden>Выйти</button></header>
+<form id="login">
+  <label for="token">Токен оператора</label>
+  <input id="token" type="password" required autocomplete="off">
+  <button class="primary">Войти</button>
+</form>
+<p id="message" role="status"></p>
+<main hidden>
+  <section>
+    <select id="filter" aria-label="Статус">
+      <option value="">Все пополнения</option>
+      <option value="pending">Ожидают решения</option>
+      <option value="success">Подтверждены</option>
+      <option value="failure">Отклонены</option>
+    </select>
+    <input id="query" type="search" placeholder="ID пополнения или сессии" aria-label="Поиск по ID">
+    <button id="refresh">Обновить</button>
+  </section>
+  <div id="rows"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const panel = document.querySelector('main');
+const states = {pending:'Ожидает', success:'Подтверждено', failure:'Отклонено'};
+let token = '';
+let sessions = [];
+let busy = false;
+
+function element(tag, text, style = '') {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  item.className = style;
+  return item;
+}
+
+function action(session, label, name, event) {
+  const button = element('button', label, name === 'success' ? 'primary' : name);
+  button.onclick = () => update(session, name, event);
+  return button;
+}
+
+function deliveryLabel(delivery) {
+  if (!delivery) return element('small', 'Доставка: нет данных');
+  const ok = delivery.status >= 200 && delivery.status < 300;
+  const result = delivery.status === 'unreachable' ? 'нет связи' : 'HTTP ' + delivery.status;
+  const time = new Date(delivery.at).toLocaleString('ru');
+  const code = delivery.code ? ' · ' + delivery.code : '';
+  return element('small', 'Доставка: ' + result + code + ' · ' + time, ok ? 'success' : 'error');
+}
+
+function render() {
+  const query = $('query').value.trim().toLowerCase();
+  const rows = $('rows');
+  rows.replaceChildren();
+  for (const s of sessions) {
+    if ($('filter').value && s.outcome !== $('filter').value) continue;
+    if (![s.id, s.topup_id].some(value => value.toLowerCase().includes(query))) continue;
+    const card = element('article', '');
+    const line = element('section', '');
+    const cents = BigInt(s.amount);
+    line.append(element('b', '$' + cents / 100n + '.' + String(cents % 100n).padStart(2,'0')),
+                element('strong', states[s.outcome], s.outcome));
+    const time = s.created_at ? new Date(s.created_at).toLocaleString('ru') : 'Дата неизвестна';
+    card.append(line, element('small', time + ' · ' + s.topup_id), element('small', s.id));
+    if (s.outcome === 'pending') {
+      line.append(action(s, 'Подтвердить', 'success'), action(s, 'Отклонить', 'failure'));
+    }
+    if (s.events.length) {
+      const details = element('details', '');
+      details.append(element('summary', 'События · ' + s.events.length));
+      for (const event of s.events) {
+        const row = element('section', '');
+        const label = element('div', event.type + ' · ' + event.payment_status);
+        label.append(element('small', event.id + (event.diagnostic ? ' · диагностика' : '')));
+        label.append(deliveryLabel(event.last_delivery));
+        row.append(label, action(s, 'Повторить webhook', 'redeliver', event));
+        details.append(row);
+      }
+      card.append(deliveryLabel(s.events[0].last_delivery), details);
+    }
+    rows.append(card);
+  }
+  if (!rows.childElementCount) rows.textContent = 'Пополнений нет';
+}
+
+function logout() {
+  token = '';
+  sessions = [];
+  $('rows').replaceChildren();
+  $('message').textContent = $('query').value = $('filter').value = '';
+  panel.hidden = $('logout').hidden = true;
+  $('login').hidden = false;
+}
+
+async function request(path, data) {
+  const response = await fetch('/operator/' + path, {
+    method: data ? 'POST' : 'GET',
+    headers: {Authorization:'Bearer ' + token, 'Content-Type':'application/json'},
+    body: JSON.stringify(data), signal: AbortSignal.timeout(10000)
+  });
+  if (response.status === 403) {
+    logout();
+    throw new Error('Неверный токен оператора');
+  }
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response.json();
+}
+
+async function update(session, name, event) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll('button').forEach(button => button.disabled = true);
+  const message = $('message');
+  message.textContent = 'Загрузка…';
+  message.className = '';
+  let report = '';
+  try {
+    if (session) {
+      const response = await request(session.id + '/' + name, event ? {event_id:event.id} : {});
+      report = deliveryLabel(response.last_delivery).textContent + ' · ' + response.event.id;
+      if (response.webhook_status !== 200) message.className = 'error';
+    }
+    sessions = await request('sessions');
+    panel.hidden = $('logout').hidden = false;
+    $('login').hidden = true;
+    render();
+    message.textContent = report;
+  } catch (error) {
+    message.className = 'error';
+    message.textContent = report + ' ' + error.message;
+    if (session && token) {
+      try { sessions = await request('sessions'); render(); }
+      catch { message.textContent += ' · Обновите список'; }
+    }
+  } finally {
+    busy = false;
+    document.querySelectorAll('button').forEach(button => button.disabled = false);
+  }
+}
+
+$('login').onsubmit = event => {
+  event.preventDefault();
+  token = $('token').value.trim();
+  $('token').value = '';
+  update();
+};
+$('logout').onclick = logout;
+$('refresh').onclick = () => update();
+$('filter').onchange = $('query').oninput = render;
+</script>
+</html>

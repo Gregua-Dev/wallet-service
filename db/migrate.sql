@@ -21,4 +21,14 @@ SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 3) AS apply_che
     \ir migrations/003_checkout.sql
     INSERT INTO schema_migrations(version) VALUES (3);
 \endif
+SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 4) AS apply_topup_time \gset
+\if :apply_topup_time
+    \ir migrations/004_topup_created_at.sql
+    INSERT INTO schema_migrations(version) VALUES (4);
+\endif
+SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 5) AS apply_catalog \gset
+\if :apply_catalog
+    \ir migrations/005_order_catalog.sql
+    INSERT INTO schema_migrations(version) VALUES (5);
+\endif
 COMMIT;

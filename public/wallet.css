@@ -1,0 +1,53 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; background: #f3f5f8; color: #172539; font: 15px/1.45 system-ui,sans-serif; font-variant-numeric: tabular-nums }
+.wrap { width: min(100% - 32px, 1000px); margin: auto }
+header { background: #142639; color: white; margin-bottom: 26px }
+.bar,h1,.line,li { display: flex; align-items: center; gap: 10px }
+.bar,li { justify-content: space-between }
+.bar { height: 68px }
+h1,h2 { margin: 0; font-size: 19px; letter-spacing: -.4px }
+svg { color: #73e5c1 }
+button,input { font: inherit; border-radius: 9px; padding: 10px 14px; min-width: 0 }
+button { font-size: 14px; font-weight: 600; cursor: pointer; border: 0; background: #edf2f7; color: #243c56 }
+header button { background: #273c51; color: white }
+#refresh { font-size: 19px; line-height: 20px }
+.primary { background: #006a59; color: white }
+button:hover { filter: brightness(.91) }
+button:disabled { opacity: .55; cursor: wait }
+input { flex: 1; border: 1px solid #c8d2dc; font-size: 16px; width: 100% }
+label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 8px }
+#login { max-width: 380px; margin: 10vh auto }
+#login label,#login button { margin-top: 20px }
+#login button { width: 100% }
+#dashboard { display: grid; grid-template-columns: 2fr 3fr; gap: 20px; padding-bottom: 36px }
+.column { min-width: 0 }
+.panel { background: white; border: 1px solid #dee5ec; border-radius: 18px; padding: 20px; margin-bottom: 20px }
+.funds { padding: 0; overflow: hidden }
+.balance { padding: 24px 20px; color: white; background: repeating-radial-gradient(circle at 112% 125%, transparent 0 14px,#ffffff14 15px 16px),linear-gradient(115deg,#054c47,#00836e) }
+.balance h2 { font-size: 15px; font-weight: 500; margin-bottom: 10px }
+strong { font-size: clamp(30px,4vw,40px); letter-spacing: -1.5px; overflow-wrap: anywhere }
+#deposit { padding: 20px }
+ul { padding: 0; margin: 12px 0 0; max-height: 430px; overflow: auto }
+li { padding: 13px 0; border-top: 1px solid #e8edf2; font-weight: 600; flex-wrap: wrap }
+li:last-child { padding-bottom: 0 }
+li > div:first-child { flex: 1 }
+small { display: block; color: #56677b; font-size: 12px; font-weight: 400; margin-top: 3px }
+.tag { display: inline-block; font: 600 11px/1.6 system-ui; padding: 2px 7px; border-radius: 6px; background: #eef2f6; color: #46576c }
+.PENDING { background: #fff1cd; color: #855100 }
+.SUCCEEDED,.PAID,.positive { color: #006856 }
+.PAID,.SUCCEEDED { background: #d9f6ec }
+.FAILED,#message.error { color: #982c29; background: #ffe8e5 }
+#message { padding: 12px 16px; margin-bottom: 16px; background: #e2ebf5; border-radius: 10px; overflow-wrap: anywhere }
+#message button { margin-left: 10px; background: white }
+@media(max-width:760px) {
+  #dashboard { display: block }
+  .panel { margin-bottom: 14px }
+  header { margin-bottom: 16px }
+  .wrap { width: calc(100% - 24px) }
+  li { gap: 7px; font-size: 14px }
+  button { padding: 11px }
+}
+
+.catalog { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 }
+.catalog button { flex:1; white-space:nowrap; color:#006a59; background:#e2f5ee }

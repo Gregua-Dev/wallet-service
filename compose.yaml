@@ -1,7 +1,6 @@
 services:
   db:
     image: postgres:17.12-bookworm
-    platform: linux/arm64
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -20,19 +19,22 @@ services:
     command: ["python", "/mock.py"]
     volumes:
       - ./mock.py:/mock.py:ro
+      - ./operator.html:/operator.html:ro
       - checkout:/data
     ports:
       - "127.0.0.1:8090:8090"
     environment:
+      MOCK_PUBLIC_URL: ${MOCK_PUBLIC_URL:-http://localhost:8090}
       OPERATOR_TOKEN: ${MOCK_OPERATOR_TOKEN:-demo-operator}
       WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-whsec_local_test}
       WEBHOOK_URL: http://wallet-service:8080/api/webhooks/stripe
 
   wallet-service:
-    platform: linux/arm64
     build: .
     environment:
+      MOCK_PUBLIC_URL: ${MOCK_PUBLIC_URL:-http://localhost:8090}
       CHECKOUT_HOST: http://mock-stripe:8090
+      WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-whsec_local_test}
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: ${POSTGRES_DB}

@@ -6,13 +6,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Drogon 1.9.11 EXACT CONFIG REQUIRED)
 find_package(libpqxx 7.10.1 EXACT CONFIG REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 add_executable(wallet-service
     src/main.cpp
     src/http/health.cpp
     src/http/api.cpp
     src/application/services.cpp
+    src/application/webhook.cpp
     src/persistence/db_probe.cpp)
 set_target_properties(wallet-service PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(wallet-service PRIVATE src)
-target_link_libraries(wallet-service PRIVATE Drogon::Drogon libpqxx::pqxx Threads::Threads)
+target_link_libraries(wallet-service PRIVATE OpenSSL::Crypto Drogon::Drogon libpqxx::pqxx Threads::Threads)
