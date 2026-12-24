@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+/build*/
+/cmake-build-*/
+.idea/
+.DS_Store
