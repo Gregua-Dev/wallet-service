@@ -128,3 +128,61 @@ mkdir -p build
 c++ -std=c++20 -Isrc tests/money.cpp -o build/money-test
 ./build/money-test
 ```
+
+## Локальный Checkout
+
+Mock поддерживает только описанные ниже JSON-запросы. Карты и учётные данные Stripe не нужны.
+Для новой демо-БД с настроенным .env выполните следующие команды. Для уже заполненной базы
+запустите scripts/db_init.sh без --seed.
+
+```sh
+sh scripts/db_init.sh --seed
+docker compose up -d --build --wait
+python3 tests/checkout.py
+```
+
+Пример для стандартных демо-токенов (bash, jq). Ключ уникален в пределах пользователя.
+Сумма от 1 до 10 000 000 центов USD. При 502 повторите запрос с тем же ключом и суммой.
+
+```bash
+key=$(uuidgen)
+create() {
+  curl -fsS http://localhost:8080/api/topups -H 'Authorization: Bearer demo-wallet-one' \
+    -H "Idempotency-Key: $key" -H 'Content-Type: application/json' -d '{"amount_cents":1250}'
+}
+result=$(create)
+echo "$result"
+id=$(jq -r .id <<< "$result")
+sid=$(jq -r .provider_session_id <<< "$result")
+curl -fsS "$(jq -r .checkout_url <<< "$result")"
+docker compose restart mock-stripe wallet-service
+curl -fsS --retry 10 --retry-connrefused http://localhost:8080/health/ready
+create
+curl -fsS "http://localhost:8080/api/topups/$id" -H 'Authorization: Bearer demo-wallet-one'
+
+operator() {
+  curl -fsS "http://localhost:8090/operator/$sid/$1" -H 'Authorization: Bearer demo-operator' \
+    -H 'Content-Type: application/json' -d "$2"
+}
+operator unpaid '{}'
+paid=$(operator async-success '{}')
+echo "$paid"
+event=$(jq -c '{event_id:.event.id}' <<< "$paid")
+operator redeliver "$event"
+operator duplicate "$event"
+operator contradiction '{}'
+```
+
+Откройте checkout_url в браузере. Страницу можно закрыть до решения оператора.
+Для новой сессии доступны success (completed с paid) или failure (async_payment_failed).
+unpaid отправляет completed без завершения. async-success отправляет async_payment_succeeded.
+Повторное завершение возвращает 409. Только contradiction создаёт противоположное событие
+с флагом contradiction в ответе оператора. Исходный результат сохраняется в SQLite в volume checkout.
+
+Mock принимает POST /v1/checkout/sessions с Idempotency-Key и JSON
+`{"amount_total":1250,"currency":"usd"}`. Wallet использует UUID пополнения как ключ.
+При повторе mock возвращает ту же сессию с текущим payment_status.
+MOCK_OPERATOR_TOKEN и MOCK_WEBHOOK_SECRET задают локальные тестовые значения.
+Каждая доставка подписывает байты JSON с префиксом Unix timestamp и точкой через HMAC-SHA256.
+До реализации POST /api/webhooks/stripe ожидается webhook_status 404. Wallet сохраняет PENDING,
+баланс не меняется. redeliver повторяет исходное тело, duplicate создаёт новый event id.

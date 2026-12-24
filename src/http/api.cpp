@@ -2,6 +2,8 @@
 #include "application/services.hpp"
 #include <drogon/HttpAppFramework.h>
 #include <charconv>
+#include <regex>
+#include <drogon/HttpClient.h>
 #include <cstdlib>
 
 namespace {
@@ -81,6 +83,117 @@ void dispatch(ApiWorkers &workers, const Sessions &sessions, const HttpRequestPt
     });
 }
 
+struct Checkout {
+    std::string id;
+    int amount;
+};
+
+using GatewayReply = std::function<void(std::string, std::string)>;
+
+void createSession(const Checkout &checkout, GatewayReply done) {
+    auto client = HttpClient::newHttpClient(variable("CHECKOUT_HOST"));
+    Json::Value params;
+    params["amount_total"] = checkout.amount;
+    params["currency"] = "usd";
+    auto request = HttpRequest::newHttpJsonRequest(params);
+    request->setMethod(Post);
+    request->setPath("/v1/checkout/sessions");
+    request->addHeader("Idempotency-Key", checkout.id);
+    client->sendRequest(request, [client, checkout, done](ReqResult result, const HttpResponsePtr &response) {
+        if (result == ReqResult::Ok && response->statusCode() == k200OK) {
+            auto data = response->getJsonObject();
+            if (data && (*data)["amount_total"] == checkout.amount && (*data)["currency"] == "usd"
+                && (*data)["id"].isString() && (*data)["url"].isString()
+                && (*data)["id"].asString().starts_with("cs_")
+                && (*data)["url"].asString().starts_with("http://localhost:8090/checkout/")) {
+                done((*data)["id"].asString(), (*data)["url"].asString());
+                return;
+            }
+        }
+        done({}, {});
+    }, 5.0);
+}
+
+HttpResponsePtr topupResponse(const pqxx::row &row) {
+    Json::Value body;
+    for (auto name : {"id", "status", "currency", "provider_session_id", "checkout_url"}) {
+        if (!row[name].is_null()) {
+            body[name] = row[name].as<std::string>();
+        }
+    }
+    body["amount_cents"] = row["amount_cents"].as<int>();
+    auto response = HttpResponse::newHttpJsonResponse(body);
+    response->addHeader("Cache-Control", "no-store");
+    return response;
+}
+
+void registerTopups(ApiWorkers &workers, Sessions sessions) {
+    app().registerHandler("/api/topups/{1}",
+        [&workers, sessions](const HttpRequestPtr &request, Reply &&reply, std::string id) {
+            if (!std::regex_match(id, std::regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"))) {
+                return reply(error(k400BadRequest, "INVALID_TOPUP_ID"));
+            }
+            dispatch(workers, sessions, request, std::move(reply), [id](pqxx::connection &db, UserId user) {
+                pqxx::read_transaction tx(db);
+                auto rows = tx.exec_params("SELECT * FROM topups WHERE user_id=$1 AND id=$2", user, id);
+                return rows.empty() ? error(k404NotFound, "TOPUP_NOT_FOUND") : topupResponse(rows[0]);
+            });
+        }, {Get});
+
+    app().registerHandler("/api/topups",
+        [&workers, sessions](const HttpRequestPtr &request, Reply &&reply) {
+            auto key = request->getHeader("idempotency-key");
+            auto data = request->getJsonObject();
+            if (key.empty() || key.size() > 255 || key.find_first_not_of(" ") == std::string::npos
+                || !data || !data->isObject() || (*data)["amount_cents"].type() != Json::intValue
+                || !(*data)["amount_cents"].isInt()) {
+                return reply(error(k400BadRequest, "INVALID_TOPUP"));
+            }
+            int amount = (*data)["amount_cents"].asInt();
+            if (amount < 1 || amount > 10000000) {
+                return reply(error(k400BadRequest, "INVALID_AMOUNT"));
+            }
+            auto checkout = std::make_shared<Checkout>(Checkout{"", amount});
+            Reply afterCommit = [&workers, sessions, request, reply, checkout](const HttpResponsePtr &response) {
+                if (checkout->id.empty()) {
+                    return reply(response);
+                }
+                createSession(*checkout, [&workers, sessions, request, reply, checkout](std::string sid, std::string url) {
+                    if (sid.empty()) {
+                        return reply(error(k502BadGateway, "RETRY_WITH_SAME_KEY"));
+                    }
+                    dispatch(workers, sessions, request, reply, [checkout, sid, url](pqxx::connection &db, UserId user) {
+                        pqxx::work tx(db);
+                        auto rows = tx.exec_params(
+                            "UPDATE topups SET provider_session_id=$3,checkout_url=$4 "
+                            "WHERE user_id=$1 AND id=$2 AND (provider_session_id IS NULL OR provider_session_id=$3) "
+                            "RETURNING *", user, checkout->id, sid, url);
+                        tx.commit();
+                        return rows.empty() ? error(k409Conflict, "SESSION_CONFLICT") : topupResponse(rows[0]);
+                    });
+                });
+            };
+            dispatch(workers, sessions, request, std::move(afterCommit),
+                [checkout, key, amount](pqxx::connection &db, UserId user) {
+                    pqxx::work tx(db);
+                    tx.exec_params("INSERT INTO topups(user_id,request_key,amount_cents) "
+                                   "SELECT user_id,$2,$3 FROM wallets WHERE user_id=$1 "
+                                   "ON CONFLICT (user_id,request_key) DO NOTHING", user, key, amount);
+                    auto rows = tx.exec_params("SELECT * FROM topups WHERE user_id=$1 AND request_key=$2", user, key);
+                    tx.commit();
+                    if (rows.empty()) return error(k404NotFound, "WALLET_NOT_FOUND");
+                    auto row = rows[0];
+                    if (row["amount_cents"].as<int>() != amount) {
+                        return error(k409Conflict, "AMOUNT_CONFLICT");
+                    }
+                    if (row["checkout_url"].is_null() && row["status"].as<std::string>() == "PENDING") {
+                        checkout->id = row["id"].as<std::string>();
+                    }
+                    return topupResponse(row);
+                });
+        }, {Post});
+}
+
 void registerAction(ApiWorkers &workers, const Sessions &sessions, Action action,
                     const std::string &path) {
     drogon::app().registerHandler(path,
@@ -127,6 +240,7 @@ void registerApi(ApiWorkers &workers) {
                                     : error(k404NotFound, "WALLET_NOT_FOUND");
                 });
         }, {Get});
+    registerTopups(workers, sessions);
     registerAction(workers, sessions, Action::Pay, "/api/orders/{1}/pay");
     registerAction(workers, sessions, Action::Cancel, "/api/orders/{1}/cancel");
 }

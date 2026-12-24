@@ -16,4 +16,9 @@ SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 2) AS apply_own
     \ir migrations/002_order_owner.sql
     INSERT INTO schema_migrations(version) VALUES (2);
 \endif
+SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 3) AS apply_checkout \gset
+\if :apply_checkout
+    \ir migrations/003_checkout.sql
+    INSERT INTO schema_migrations(version) VALUES (3);
+\endif
 COMMIT;

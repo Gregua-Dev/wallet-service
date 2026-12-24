@@ -15,10 +15,24 @@ services:
       retries: 5
       start_period: 10s
 
+  mock-stripe:
+    image: python:3.13-slim
+    command: ["python", "/mock.py"]
+    volumes:
+      - ./mock.py:/mock.py:ro
+      - checkout:/data
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      OPERATOR_TOKEN: ${MOCK_OPERATOR_TOKEN:-demo-operator}
+      WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-whsec_local_test}
+      WEBHOOK_URL: http://wallet-service:8080/api/webhooks/stripe
+
   wallet-service:
     platform: linux/arm64
     build: .
     environment:
+      CHECKOUT_HOST: http://mock-stripe:8090
       PGHOST: db
       PGPORT: "5432"
       PGDATABASE: ${POSTGRES_DB}
@@ -39,3 +53,4 @@ services:
 
 volumes:
   pgdata:
+  checkout:
