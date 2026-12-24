@@ -11,4 +11,9 @@ SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 1) AS apply_wal
     \ir migrations/001_wallet.sql
     INSERT INTO schema_migrations(version) VALUES (1);
 \endif
+SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 2) AS apply_owner \gset
+\if :apply_owner
+    \ir migrations/002_order_owner.sql
+    INSERT INTO schema_migrations(version) VALUES (2);
+\endif
 COMMIT;

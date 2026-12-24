@@ -1,0 +1,114 @@
+"""Run against a fresh seeded test database after api_fixture.sql only."""
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+base = os.environ["TEST_URL"]
+one = os.environ["DEMO_TOKEN_1"]
+two = os.environ["DEMO_TOKEN_2"]
+
+
+def request(path, token=one, body=None):
+    req = Request(base + "/api/" + path, data=body,
+                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        response = urlopen(req, timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+def snapshot(token=one):
+    status, data = request("wallet", token)
+    assert status == 200 and data["code"] == "OK", data
+    assert data["balance_cents"] == sum(row["delta_cents"] for row in data["ledger"])
+    return data
+
+
+def order(number, action, token=one):
+    return request(f"orders/{number}/{action}", token, b'{"user_id":2,"amount_cents":1}')
+
+
+def check(number, action, http, code, state, cents, token=one):
+    status, result = order(number, action, token)
+    print(number, action, status, result)
+    assert (status, result["code"], result["status"], result["balance_cents"]) == (
+        http, code, state, cents)
+    current = snapshot(token)
+    assert current["balance_cents"] == cents
+    assert next(o for o in current["orders"] if o["id"] == number)["status"] == state
+
+
+initial = snapshot()
+assert initial["balance_cents"] == 10000
+assert [o["id"] for o in initial["orders"]] == [101, 102, 103]
+assert len(initial["topups"]) == 1
+assert request("wallet", "invalid")[0] == 401
+assert order(201, "pay")[0] == order(999, "pay")[0] == 404
+assert order(101, "cancel", two)[0] == 404
+check(101, "cancel", 409, "ORDER_NOT_PAID", "CREATED", 10000)
+assert snapshot() == initial
+check(101, "pay", 200, "PAID", "PAID", 2000)
+paid = snapshot()
+check(101, "pay", 200, "ALREADY_PAID", "PAID", 2000)
+check(102, "pay", 409, "INSUFFICIENT_FUNDS", "CREATED", 2000)
+assert snapshot() == paid
+check(101, "cancel", 200, "CANCELED", "CANCELED", 10000)
+canceled = snapshot()
+check(101, "cancel", 200, "ALREADY_CANCELED", "CANCELED", 10000)
+check(101, "pay", 409, "ORDER_CANCELED", "CANCELED", 10000)
+assert snapshot() == canceled
+assert [(e["kind"], e["delta_cents"]) for e in canceled["ledger"]] == [
+    ("REFUND", 8000), ("PURCHASE", -8000), ("TOPUP", 10000)]
+check(102, "pay", 200, "PAID", "PAID", 2000)
+
+with ThreadPoolExecutor(2) as pool:
+    results = list(pool.map(lambda n: order(n, "pay", two), [201, 202]))
+print("parallel", results)
+assert sorted((s, data["code"]) for s, data in results) == [
+    (200, "PAID"), (409, "INSUFFICIENT_FUNDS")]
+assert snapshot(two)["balance_cents"] == 2000
+assert len(snapshot(two)["ledger"]) == 2
+
+# The runner supplies a psql command bound to the isolated test database.
+def sql(statement):
+    subprocess.run(sys.argv[1:], input=statement, text=True, check=True)
+
+
+sql("UPDATE orders SET status='ISSUED' WHERE id=102 AND user_id=1 AND status='PAID';")
+issued = snapshot()
+check(102, "pay", 200, "ALREADY_PAID", "ISSUED", 2000)
+check(102, "cancel", 409, "ORDER_ALREADY_ISSUED", "ISSUED", 2000)
+assert snapshot() == issued
+
+sql("""
+CREATE FUNCTION fail_entry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'test rollback';
+END;
+$$;
+CREATE TRIGGER fail_entry BEFORE INSERT ON ledger_entries
+    FOR EACH ROW EXECUTE FUNCTION fail_entry();
+""")
+try:
+    assert order(103, "pay")[0] == 500
+    assert snapshot() == issued
+    print("ledger insert failure: rollback verified")
+finally:
+    sql("DROP TRIGGER fail_entry ON ledger_entries; DROP FUNCTION fail_entry();")
+
+with ThreadPoolExecutor(2) as pool:
+    race = list(pool.map(lambda action: order(103, action), ["pay", "cancel"]))
+print("pay/cancel", race)
+assert race[0][0] == 200 and race[0][1]["code"] == "PAID"
+final = snapshot()
+effects = [e["delta_cents"] for e in final["ledger"] if e["order_id"] == 103]
+state = next(o["status"] for o in final["orders"] if o["id"] == 103)
+assert (race[1][0], race[1][1]["code"], state, final["balance_cents"], effects) in [
+    (409, "ORDER_NOT_PAID", "PAID", 0, [-2000]),
+    (200, "CANCELED", "CANCELED", 2000, [2000, -2000])]
