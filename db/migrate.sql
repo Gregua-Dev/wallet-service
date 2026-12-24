@@ -1,0 +1,14 @@
+\set ON_ERROR_STOP on
+BEGIN;
+SELECT pg_advisory_xact_lock(73510482);
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version integer PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+
+SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version = 1) AS apply_wallet \gset
+\if :apply_wallet
+    \ir migrations/001_wallet.sql
+    INSERT INTO schema_migrations(version) VALUES (1);
+\endif
+COMMIT;

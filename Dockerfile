@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=build /usr/local/lib/libjsoncpp.so* /usr/local/lib/
 COPY --from=build /build/app/wallet-service /usr/local/bin/
 RUN ldconfig && ldd /usr/local/bin/wallet-service > /tmp/libs && ! grep -q 'not found' /tmp/libs
+RUN install -d -m 0700 -o 10001 -g 10001 /tmp/wallet-uploads
 USER 10001:10001
 EXPOSE 8080
 CMD ["/usr/local/bin/wallet-service"]

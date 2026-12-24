@@ -5,5 +5,8 @@
 int main() {
     DbProbe probe;
     registerHealth(probe);
-    drogon::app().addListener("0.0.0.0", 8080).run();
+    drogon::app()
+        .setUploadPath("/tmp/wallet-uploads")
+        .addListener("0.0.0.0", 8080)
+        .run();
 }
