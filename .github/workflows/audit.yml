@@ -33,3 +33,24 @@ jobs:
         run: sh tests/webhook.sh
       - name: Two backend replicas and recovery
         run: sh tests/e2e.sh
+
+  browser:
+    name: Playwright · Chromium and PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: tests/browser
+      - run: npx playwright install --with-deps chromium
+        working-directory: tests/browser
+      - run: sh tests/browser/run.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-screenshots
+          path: tests/browser/test-results/**/*.png
+          retention-days: 7

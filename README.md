@@ -352,3 +352,23 @@ sh tests/e2e.sh
 В GitHub Actions откройте шаг соответствующего сценария в задании
 **C++ backend · ASan + UBSan**. Для возврата к обычным тестам выполните
 `unset WALLET_SANITIZERS`.
+
+### Браузерные тесты Playwright
+
+Нужны Node.js 22 с npm, Python 3, Docker Compose v2 и OpenSSL. Из корня репозитория:
+
+```sh
+npm ci --prefix tests/browser
+tests/browser/node_modules/.bin/playwright install --with-deps chromium
+sh tests/browser/run.sh
+```
+
+Скрипт создаёт отдельный проект Compose с PostgreSQL, C++ backend и mock Stripe
+на свободных локальных портах. Две независимые сессии проверяют один кошелёк:
+ожидающее пополнение обновляется автоматически, после оплаты и отмены
+пользователь нажимает «Обновить». Мобильный сценарий использует сенсорный
+Chromium с экраном 390 × 844. После тестов скрипт запускает SQL-аудит
+и удаляет контейнеры и тома проекта.
+
+При падении теста снимки экрана доступны в `tests/browser/test-results/`.
+GitHub Actions хранит их в артефакте `playwright-screenshots` семь дней.
