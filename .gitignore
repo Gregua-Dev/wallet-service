@@ -5,3 +5,37 @@
 /cmake-build-*/
 .idea/
 .DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage*
+htmlcov/
+*.egg-info/
+dist/
+
+# Local credentials
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
+id_rsa
+id_ed25519
+.env.example.local
+
+# Temporary files and test output
+*.tmp
+*.temp
+*.log
+*.swp
+*~
+/tests/load/results/
