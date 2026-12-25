@@ -1,0 +1,12 @@
+name: Wallet audit
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install pytest
+      - run: python3 -m pytest -q tests/test_audit.py
