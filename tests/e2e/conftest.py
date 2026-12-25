@@ -45,7 +45,11 @@ volumes:""" + volumes
                MOCK_OPERATOR_TOKEN="operator", MOCK_WEBHOOK_SECRET="test_secret",
                MOCK_PUBLIC_URL="http://localhost:8090")
     # Keep relative build and bind paths rooted in the repository.
-    config.write_text(source.replace("build: .", f"build: '{ROOT}'")
+    sanitize = os.environ.get("WALLET_SANITIZERS") == "1"
+    build = f"build: '{ROOT}'"
+    if sanitize:
+        build = f"build: {{context: '{ROOT}', target: sanitizers}}"
+    config.write_text(source.replace("build: .", build)
                       .replace("./mock.py", str(ROOT / "mock.py"))
                       .replace("./operator.html", str(ROOT / "operator.html")))
 
@@ -106,9 +110,16 @@ volumes:""" + volumes
     finally:
         failed = sys.exc_info()[0] is not None or request.session.testsfailed
         try:
-            compose("down", "-v", "-t", "3")
+            try:
+                if sanitize:
+                    containers = compose("ps", "-aq", "wallet-service", "wallet-second").split()
+                    if containers:
+                        subprocess.run(["sh", "tests/check-sanitizers.sh", *containers],
+                                       cwd=ROOT, check=True)
+            finally:
+                compose("down", "-v", "-t", "3")
         except (OSError, subprocess.SubprocessError) as error:
-            if not failed:
+            if sanitize or not failed:
                 raise
             print(f"Cleanup failed for {project}: {error}", file=sys.stderr)
 

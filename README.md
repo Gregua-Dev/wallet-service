@@ -332,3 +332,23 @@ redeliver повторяет исходное тело, duplicate создаёт
 [основной прогон](docs/benchmarks/summary.md),
 [повторные замеры](docs/benchmarks/repeat/summary.md),
 [сравнение подключений A/B](docs/benchmarks/workers/summary.md).
+
+### ASan и UBSan
+
+В окружении с заданными POSTGRES_USER, POSTGRES_DB и POSTGRES_PASSWORD
+выполните из корня проекта:
+
+```sh
+export WALLET_SANITIZERS=1
+sh tests/api.sh
+sh tests/webhook.sh
+sh tests/e2e.sh
+```
+
+Эти сценарии собирают Docker-этап `sanitizers` с
+`-DCMAKE_BUILD_TYPE=Sanitizers`. Инструментируется исполняемый файл
+`wallet-service`. Перед удалением контейнеров тесты выводят логи backend
+за все перезапуски и завершаются с ошибкой при диагностике ASan или UBSan.
+В GitHub Actions откройте шаг соответствующего сценария в задании
+**C++ backend · ASan + UBSan**. Для возврата к обычным тестам выполните
+`unset WALLET_SANITIZERS`.

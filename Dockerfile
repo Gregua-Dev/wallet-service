@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim AS build
+FROM debian:bookworm-slim AS dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git cmake g++ make libpq-dev libssl-dev uuid-dev zlib1g-dev
 WORKDIR /build
@@ -14,6 +14,17 @@ RUN git clone --depth 1 --branch v1.9.11 --recursive --shallow-submodules https:
     cmake --build drogon-build -j2 --target install
 COPY CMakeLists.txt .
 COPY src src
+FROM dependencies AS sanitizers
+RUN cmake -S . -B app -DCMAKE_BUILD_TYPE=Sanitizers && cmake --build app -j2
+RUN apt-get update && apt-get install -y --no-install-recommends curl && ldconfig
+RUN install -d -m 0700 -o 10001 -g 10001 /tmp/wallet-uploads
+COPY public /srv/wallet
+ENV ASAN_OPTIONS=halt_on_error=1:exitcode=86 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1:exitcode=87
+USER 10001:10001
+CMD ["/build/app/wallet-service"]
+
+FROM dependencies AS build
 RUN cmake -S . -B app -DCMAKE_BUILD_TYPE=Release && cmake --build app -j2
 
 FROM debian:bookworm-slim

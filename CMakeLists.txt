@@ -18,3 +18,10 @@ add_executable(wallet-service
 set_target_properties(wallet-service PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(wallet-service PRIVATE src)
 target_link_libraries(wallet-service PRIVATE OpenSSL::Crypto Drogon::Drogon libpqxx::pqxx Threads::Threads)
+
+if(CMAKE_BUILD_TYPE STREQUAL "Sanitizers")
+    target_compile_options(wallet-service PRIVATE
+        -O1 -g1 -fno-omit-frame-pointer -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-pie)
+    target_link_options(wallet-service PRIVATE -fsanitize=address,undefined -no-pie)
+endif()

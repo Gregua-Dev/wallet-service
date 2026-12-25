@@ -15,3 +15,21 @@ jobs:
         env:
           POSTGRES_USER: wallet_test
           POSTGRES_DB: wallet_test
+
+  sanitizers:
+    name: C++ backend · ASan + UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      WALLET_SANITIZERS: "1"
+      POSTGRES_USER: wallet_test
+      POSTGRES_DB: wallet_test
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+      - name: API and PostgreSQL audit
+        run: sh tests/api.sh
+      - name: Checkout, webhooks and restarts
+        run: sh tests/webhook.sh
+      - name: Two backend replicas and recovery
+        run: sh tests/e2e.sh
