@@ -1,12 +1,17 @@
-name: Wallet audit
+name: Wallet CI
 on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  audit:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m pip install pytest
-      - run: python3 -m pytest -q tests/test_audit.py
+      - run: python3 -m pip install pytest==8.4.2
+      - run: |
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+      - run: make verify
+        env:
+          POSTGRES_USER: wallet_test
+          POSTGRES_DB: wallet_test
