@@ -6,7 +6,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import httpx
+import psycopg
 import pytest
 
 
@@ -18,6 +21,9 @@ def request(url, data=None, expected=200, token="one", headers=None, gate=None):
         if gate:
             gate.wait(timeout=4)
         response = client.send(req)
+        if isinstance(expected, tuple):
+            assert response.status_code in expected, (url, response.status_code, response.text)
+            return response.status_code, response.json()
         if expected is None:
             return response.status_code, response.json()["code"]
         assert response.status_code == expected, (url, response.status_code, response.text)
@@ -117,18 +123,23 @@ class Wallet:
             if status == "CANCELED":
                 effects.append(("REFUND", str(number), 8000))
         assert sorted(sql("""
-            SELECT kind,coalesce(order_id::text,topup_id::text),delta_cents FROM ledger_entries
-        """).fetchall()) == sorted(effects)
+            SELECT user_id,kind,coalesce(order_id::text,topup_id::text),delta_cents FROM ledger_entries
+        """).fetchall()) == sorted((1, *effect) for effect in effects)
 
 
 @pytest.fixture
 def wallet(stack):
-    db, urls, restart, _ = stack
+    options, urls, restart, _ = stack
+    db = psycopg.connect(**options)
     assert db.info.dbname == "wallet_e2e"
     db.execute("TRUNCATE wallets CASCADE")
     db.execute("INSERT INTO wallets(user_id) VALUES (1),(2)")
     db.execute("INSERT INTO orders(id,user_id,amount_cents) VALUES (101,1,8000),(102,1,8000),(103,1,2000)")
-    return Wallet(db, urls, restart)
+    instance = Wallet(db, urls, restart)
+    try:
+        yield instance
+    finally:
+        instance.db.close()
 
 
 def test_two_topups(wallet):
@@ -228,21 +239,23 @@ def test_restart(wallet):
 
 def test_parallel_connections(wallet, observer):
     db = wallet.db
+    blocked = set()
 
     def observe():
         try:
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline:
                 # Each poll needs a fresh activity snapshot while db holds the row lock.
-                count = observer.execute("""
-                    SELECT count(DISTINCT pid) FROM pg_stat_activity
-                    WHERE datname=current_database() AND state='active'
+                rows = observer.execute("""
+                    SELECT DISTINCT pid FROM pg_stat_activity
+                    WHERE datname=current_database() AND state='active' AND application_name='wallet-worker'
                       AND wait_event_type='Lock' AND query ILIKE '%wallets%FOR UPDATE%'
-                """).fetchone()[0]
-                if count >= 2:
+                """).fetchall()
+                if len(rows) >= 2:
+                    blocked.update(row[0] for row in rows)
                     return
                 time.sleep(0.02)
-            pytest.fail(f"Only {count} backend connections waiting")
+            pytest.fail(f"Only {len(rows)} backend connections waiting")
         finally:
             db.execute("COMMIT")
 
@@ -253,26 +266,74 @@ def test_parallel_connections(wallet, observer):
     assert results == ("INSUFFICIENT_FUNDS", "INSUFFICIENT_FUNDS")
     wallet.check(0)
 
+    # Pay and snapshot use different operation types on the same worker threads.
+    # Force more tasks than workers and verify the original sessions survived.
+    for _ in range(8):
+        wallet.check_api(0, "api")
+    sessions = observer.execute("""
+        SELECT pid,state FROM pg_stat_activity
+        WHERE datname=current_database() AND application_name='wallet-worker'
+          AND client_addr IN (SELECT client_addr FROM pg_stat_activity WHERE pid=ANY(%s))
+    """, (list(blocked),)).fetchall()
+    assert blocked <= {pid for pid, _ in sessions}
+    assert 2 <= len(sessions) <= 4
+    assert all(state == "idle" for _, state in sessions)
+
 
 repeat = pytest.mark.parametrize("iteration", range(20))
 
+# Ordered cases run even when all randomized starts produce the same result.
+schedules = pytest.mark.parametrize("iteration", [*range(20), "left-first", "right-first"])
 
-@repeat
-def test_competing_orders(wallet, iteration):
+
+@pytest.fixture
+def compete(iteration, outcomes):
+    def run(left, right, scenario, labels, left_won):
+        if iteration == "left-first":
+            results = left(None), right(None)
+        elif iteration == "right-first":
+            second = right(None)
+            results = left(None), second
+        else:
+            results = race(left, right)
+
+        winner = left_won(*results) if len(labels) > 1 else None
+        if isinstance(iteration, str):
+            if winner is not None:
+                assert winner == (iteration == "left-first"), (scenario, iteration, results)
+        else:
+            totals = outcomes.setdefault(scenario, dict.fromkeys(labels, 0))
+            totals[labels[1] if winner is False else labels[0]] += 1
+        return results
+
+    return run
+
+
+@schedules
+def test_competing_orders(wallet, compete):
     wallet.fund()
-    results = race(lambda g: wallet.action(101, "pay", g, None),
-                   lambda g: wallet.action(102, "pay", g, None))
+    results = compete(
+        lambda g: wallet.action(101, "pay", g, None),
+        lambda g: wallet.action(102, "pay", g, None),
+        "competing orders", ('order 101 paid', 'order 102 paid'),
+        lambda left, right: left == (200, "PAID"),
+    )
     assert sorted(results) == [(200, "PAID"), (409, "INSUFFICIENT_FUNDS")]
     wallet.orders[101 + results.index((200, "PAID"))] = "PAID"
     wallet.check(2000)
 
 
-@repeat
+@schedules
 @pytest.mark.parametrize("funds", [10000, 5000])
-def test_pay_cancel(wallet, iteration, funds):
+def test_pay_cancel(wallet, compete, funds):
     wallet.fund(funds)
-    pay, cancel = race(lambda g: wallet.action(101, "pay", g, None),
-                       lambda g: wallet.action(101, "cancel", g, None))
+    pay, cancel = compete(
+        lambda g: wallet.action(101, "pay", g, None),
+        lambda g: wallet.action(101, "cancel", g, None),
+        f"pay + cancel funds={funds}",
+        ("both rejected",) if funds < 8000 else ("refunded", "paid"),
+        lambda left, right: right == (200, "CANCELED"),
+    )
     if funds < 8000:
         assert pay == (409, "INSUFFICIENT_FUNDS")
         assert cancel == (409, "ORDER_NOT_PAID")
@@ -288,9 +349,9 @@ def test_pay_cancel(wallet, iteration, funds):
             wallet.check(10000)
 
 
-@repeat
+@schedules
 @pytest.mark.parametrize("verb,status,balance", [("pay", "PAID", 2000), ("cancel", "CANCELED", 10000)])
-def test_retry(wallet, iteration, verb, status, balance):
+def test_retry(wallet, compete, verb, status, balance):
     wallet.fund()
     if verb == "cancel":
         wallet.pay()
@@ -298,46 +359,341 @@ def test_retry(wallet, iteration, verb, status, balance):
     def attempt(gate):
         return wallet.action(101, verb, gate)
 
-    assert sorted(race(attempt, attempt)) == ["ALREADY_" + status, status]
+    results = compete(
+        attempt, attempt,
+        f"retry {verb}", ('left applied', 'right applied'),
+        lambda left, right: left == status,
+    )
+    assert sorted(results) == ["ALREADY_" + status, status]
     wallet.orders[101] = status
     wallet.check(balance)
 
 
 @repeat
-def test_duplicate_webhooks(wallet, iteration):
+def test_duplicate_webhooks(wallet, iteration, outcomes):
     uid = wallet.pending()
 
     def send(gate):
         return wallet.webhook(uid, gate)
 
     assert race(send, send) == ("ACCEPTED", "ACCEPTED")
+    outcomes.setdefault("duplicate webhooks", {"both accepted": 0})["both accepted"] += 1
     amount, _, sid = wallet.topups[uid]
     wallet.topups[uid] = (amount, "SUCCEEDED", sid)
     wallet.check(10000)
 
 
-@repeat
-def test_cross_backend_double_spend(wallet, iteration):
+@schedules
+def test_cross_backend_double_spend(wallet, compete):
     wallet.fund()
     wallet.check(10000)
     wallet.check_api(10000, "second")
-    results = race(lambda g: wallet.action(101, "pay", g, None),
-                   lambda g: wallet.action(102, "pay", g, None, backend="second"))
+    results = compete(
+        lambda g: wallet.action(101, "pay", g, None),
+        lambda g: wallet.action(102, "pay", g, None, backend="second"),
+        "two backends competing orders", ('order 101 paid', 'order 102 paid'),
+        lambda left, right: left == (200, "PAID"),
+    )
     assert sorted(results) == [(200, "PAID"), (409, "INSUFFICIENT_FUNDS")]
     wallet.orders[101 + results.index((200, "PAID"))] = "PAID"
     wallet.check(2000)
     wallet.check_api(2000, "second")
 
 
-@repeat
-def test_cross_backend_duplicate_cancel(wallet, iteration):
+@schedules
+def test_cross_backend_duplicate_cancel(wallet, compete):
     wallet.fund()
     wallet.pay()
     wallet.check(2000)
     wallet.check_api(2000, "second")
-    results = race(lambda g: wallet.action(101, "cancel", g),
-                   lambda g: wallet.action(101, "cancel", g, backend="second"))
+    results = compete(
+        lambda g: wallet.action(101, "cancel", g),
+        lambda g: wallet.action(101, "cancel", g, backend="second"),
+        "two backends duplicate cancel", ('first backend canceled', 'second backend canceled'),
+        lambda left, right: left == "CANCELED",
+    )
     assert sorted(results) == ["ALREADY_CANCELED", "CANCELED"]
     wallet.orders[101] = "CANCELED"
     wallet.check(10000)
     wallet.check_api(10000, "second")
+
+
+def drop_success_response(url, path):
+    class DropResponse(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.connection.settimeout(4)
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = {key: self.headers[key] for key in ("Authorization", "Content-Type")}
+            # Read the complete backend response, then close without writing to the client.
+            with httpx.Client(timeout=8, trust_env=False) as upstream:
+                self.server.received = upstream.post(url + self.path, content=body, headers=headers)
+            self.close_connection = True
+
+    with HTTPServer(("127.0.0.1", 0), DropResponse) as proxy, ThreadPoolExecutor(1) as pool:
+        proxy.timeout = 4
+        handled = pool.submit(proxy.handle_request)
+        with pytest.raises(httpx.RemoteProtocolError):
+            request(f"http://127.0.0.1:{proxy.server_port}{path}", b"{}")
+        handled.result(timeout=10)
+        assert proxy.received.status_code == 200, proxy.received.text
+        return proxy.received.json()
+
+
+@pytest.mark.parametrize("verb,status,balance", [("pay", "PAID", 2000), ("cancel", "CANCELED", 10000)])
+def test_lost_http_response(wallet, verb, status, balance):
+    wallet.fund()
+    if verb == "cancel":
+        wallet.pay()
+    wallet.check(10000 if verb == "pay" else 2000)
+    upstream = drop_success_response(wallet.urls["api"], f"/orders/101/{verb}")
+    assert upstream["code"] == status
+    wallet.orders[101] = status
+    wallet.check(balance)
+    assert wallet.action(101, verb, backend="second") == "ALREADY_" + status
+    wallet.check(balance)
+
+
+def test_webhook_database_outage(wallet, stack):
+    options, _, _, outage = stack
+    uid = wallet.pending()
+    wallet.check(0)
+    sid = wallet.topups[uid][2]
+    wallet.db.close()
+    with outage("db"):
+        delivery = request(f"{wallet.urls['mock']}/operator/{sid}/success", b"{}", token="operator")
+        assert delivery["webhook_status"] == 503, delivery
+        assert delivery["last_delivery"]["code"] == "DB_UNAVAILABLE_RECHECK_WALLET"
+        event = delivery["event"]["id"]
+
+    wallet.db = psycopg.connect(**options)
+    wallet.check(0)
+    events = "SELECT provider_event_id,provider_session_id,processed_status FROM webhook_events"
+    assert wallet.db.execute(events).fetchall() == []
+    for _ in range(2):
+        assert wallet.resolve(uid, "redeliver", event) == event
+        wallet.check(10000)
+        assert wallet.db.execute(events).fetchall() == [(event, sid, "SUCCEEDED")]
+
+
+def test_checkout_provider_outage(wallet, stack):
+    outage = stack[3]
+    headers = {"Idempotency-Key": str(uuid.uuid4())}
+    body = json.dumps({"amount_cents": 10000})
+    url = wallet.urls["api"] + "/topups"
+    with outage("mock-stripe"):
+        failure = request(url, body, expected=502, headers=headers)
+        assert failure["code"] == "RETRY_WITH_SAME_KEY"
+        rows = wallet.db.execute("""
+            SELECT id::text,provider_session_id,checkout_url FROM topups
+            WHERE user_id=1 AND request_key=%s
+        """, (headers["Idempotency-Key"],)).fetchall()
+        assert len(rows) == 1
+        uid, sid, checkout = rows[0]
+        assert sid is None and checkout is None
+        wallet.topups[uid] = (10000, "PENDING", None)
+        wallet.check(0)
+
+    linked = request(url, body, headers=headers)
+    assert linked["id"] == uid and linked["status"] == "PENDING"
+    sid = linked["provider_session_id"]
+    assert sid and linked["checkout_url"].endswith("/checkout/" + sid)
+    wallet.topups[uid] = (10000, "PENDING", sid)
+    wallet.check(0)
+    assert request(url, body, headers=headers) == linked
+    sessions = request(wallet.urls["mock"] + "/operator/sessions", token="operator")
+    assert [s["id"] for s in sessions if s["topup_id"] == uid] == [sid]
+    event = wallet.resolve(uid)
+    wallet.check(10000)
+    assert request(url, body, headers=headers)["id"] == uid
+    assert wallet.resolve(uid, "redeliver", event) == event
+    wallet.check(10000)
+
+
+def check_mixed(wallet, balance):
+    wallet.check(balance)
+    wallet.check_api(balance, "second")
+    for backend in ("api", "second"):
+        other = request(wallet.urls[backend] + "/wallet", token="two")
+        assert other["balance_cents"] == 0
+        assert other["orders"] == other["topups"] == other["ledger"] == []
+
+
+@schedules
+def test_cross_backend_webhook_pay(wallet, compete):
+    uid = wallet.pending()
+    accepted, pay = compete(
+        lambda g: wallet.webhook(uid, g),
+        lambda g: wallet.action(101, "pay", g, None, backend="second"),
+        "webhook + pay", ('paid', 'insufficient funds'),
+        lambda left, right: right == (200, "PAID"),
+    )
+    assert accepted == "ACCEPTED"
+    amount, _, sid = wallet.topups[uid]
+    wallet.topups[uid] = (amount, "SUCCEEDED", sid)
+    assert wallet.db.execute("""
+        SELECT provider_event_id,provider_session_id,processed_status FROM webhook_events
+    """).fetchall() == [("evt_" + uid, sid, "SUCCEEDED")]
+    if pay == (200, "PAID"):
+        wallet.orders[101] = "PAID"
+        check_mixed(wallet, 2000)
+    else:
+        assert pay == (409, "INSUFFICIENT_FUNDS")
+        check_mixed(wallet, 10000)
+
+
+@schedules
+def test_cross_backend_cancel_then_spend(wallet, compete):
+    wallet.fund()
+    wallet.pay(101)
+    check_mixed(wallet, 2000)
+    cancel, pay = compete(
+        lambda g: wallet.action(101, "cancel", g, None),
+        lambda g: wallet.action(102, "pay", g, None, backend="second"),
+        "cancel + other pay", ('paid', 'insufficient funds'),
+        lambda left, right: right == (200, "PAID"),
+    )
+    assert cancel == (200, "CANCELED")
+    wallet.orders[101] = "CANCELED"
+    if pay == (200, "PAID"):
+        wallet.orders[102] = "PAID"
+        check_mixed(wallet, 2000)
+    else:
+        assert pay == (409, "INSUFFICIENT_FUNDS")
+        check_mixed(wallet, 10000)
+
+
+@schedules
+@pytest.mark.parametrize("funds", [10000, 5000])
+def test_cross_backend_same_order(wallet, compete, funds):
+    wallet.fund(funds)
+    pay, cancel = compete(
+        lambda g: wallet.action(101, "pay", g, None),
+        lambda g: wallet.action(101, "cancel", g, None, backend="second"),
+        f"two backends pay + cancel funds={funds}",
+        ("both rejected",) if funds < 8000 else ("refunded", "paid"),
+        lambda left, right: right == (200, "CANCELED"),
+    )
+    if funds < 8000:
+        assert pay == (409, "INSUFFICIENT_FUNDS")
+        assert cancel == (409, "ORDER_NOT_PAID")
+        check_mixed(wallet, funds)
+        return
+    assert pay == (200, "PAID")
+    if cancel == (409, "ORDER_NOT_PAID"):
+        wallet.orders[101] = "PAID"
+        check_mixed(wallet, 2000)
+    else:
+        assert cancel == (200, "CANCELED")
+        wallet.orders[101] = "CANCELED"
+        check_mixed(wallet, 10000)
+
+
+@repeat
+def test_cross_backend_shared_key(wallet, iteration, outcomes):
+    key = str(uuid.uuid4())
+    headers = {"Idempotency-Key": key}
+
+    def topup(backend, token, gate):
+        return request(wallet.urls[backend] + "/topups", b'{"amount_cents":10000}',
+                       token=token, headers=headers, gate=gate)
+
+    def order(backend, token, gate, expected):
+        return request(wallet.urls[backend] + "/orders", b'{"product_id":"standard"}',
+                       expected=expected, token=token, headers=headers, gate=gate)
+
+    def shared_race(left, right, operation):
+        result = race(left, right)
+        totals = outcomes.setdefault("shared key topup + order", {"created": 0, "replayed": 0})
+        totals[operation] += 1
+        return result
+
+    # Same key in both namespaces, then concurrent replays on the opposite instances.
+    first, created = shared_race(lambda g: topup("api", "one", g),
+                          lambda g: order("second", "one", g, 201), "created")
+    assert created == {"id": created["id"], "amount_cents": 8000, "status": "CREATED"}
+    assert first["status"] == "PENDING" and first["amount_cents"] == 10000
+    assert first["provider_session_id"]
+    wallet.orders[created["id"]] = "CREATED"
+    wallet.topups[first["id"]] = (10000, "PENDING", first["provider_session_id"])
+    check_mixed(wallet, 0)
+    assert shared_race(lambda g: topup("second", "one", g),
+                lambda g: order("api", "one", g, 200), "replayed") == (first, created)
+    check_mixed(wallet, 0)
+
+    # The same key belongs independently to each authenticated user.
+    second, other = shared_race(lambda g: topup("second", "two", g),
+                         lambda g: order("api", "two", g, 201), "created")
+    assert second["id"] != first["id"]
+    assert second["provider_session_id"] != first["provider_session_id"]
+    assert second["status"] == "PENDING" and second["amount_cents"] == 10000
+    assert other["id"] != created["id"]
+    assert other["amount_cents"] == 8000 and other["status"] == "CREATED"
+    assert shared_race(lambda g: topup("api", "two", g),
+                lambda g: order("second", "two", g, 200), "replayed") == (second, other)
+
+
+    for token, foreign, foreign_order in [("one", second, other), ("two", first, created)]:
+        request(wallet.urls["second"] + "/topups/" + foreign["id"], expected=404, token=token)
+        assert wallet.action(foreign_order["id"], "pay", expected=404, token=token) == "ORDER_NOT_FOUND"
+
+    for backend in ("api", "second"):
+        wallet.check_api(0, backend)
+        view = request(wallet.urls[backend] + "/wallet", token="two")
+        assert view["balance_cents"] == 0 and view["ledger"] == []
+        assert [o["id"] for o in view["orders"]] == [other["id"]]
+        assert [t["id"] for t in view["topups"]] == [second["id"]]
+
+    sql = wallet.db.execute
+    assert sql("""
+        SELECT user_id,id,amount_cents,status,request_key FROM orders ORDER BY user_id,id
+    """).fetchall() == [(1, 101, 8000, "CREATED", None), (1, 102, 8000, "CREATED", None),
+                       (1, 103, 2000, "CREATED", None), (1, created["id"], 8000, "CREATED", key),
+                       (2, other["id"], 8000, "CREATED", key)]
+    assert sql("""
+        SELECT user_id,id::text,amount_cents,status,request_key,provider_session_id
+        FROM topups ORDER BY user_id
+    """).fetchall() == [(user, item["id"], 10000, "PENDING", key, item["provider_session_id"])
+                       for user, item in enumerate((first, second), 1)]
+    assert sql("SELECT * FROM ledger_entries").fetchall() == []
+    assert sql("SELECT user_id,balance_cents FROM wallets ORDER BY user_id").fetchall() == [(1, 0), (2, 0)]
+
+
+@schedules
+def test_cross_backend_duplicate_creation(wallet, compete):
+    key = str(uuid.uuid4())
+    headers = {"Idempotency-Key": key}
+
+    def create(backend, path, body, expected, gate):
+        return request(wallet.urls[backend] + path, body, expected, headers=headers, gate=gate)
+
+    def checkout(backend, gate):
+        return create(backend, "/topups", b'{"amount_cents":10000}', 200, gate)
+
+    def order(backend, gate):
+        return create(backend, "/orders", b'{"product_id":"standard"}', (200, 201), gate)
+
+    first, second = compete(
+        lambda g: checkout("api", g), lambda g: checkout("second", g),
+        "duplicate topup creation", ("same session",), None,
+    )
+    assert first == second
+    assert first["amount_cents"] == 10000 and first["status"] == "PENDING"
+    sid = first["provider_session_id"]
+    assert sid
+    wallet.topups[first["id"]] = (10000, "PENDING", sid)
+    check_mixed(wallet, 0)
+    sessions = request(wallet.urls["mock"] + "/operator/sessions", token="operator")
+    assert [s["id"] for s in sessions if s["topup_id"] == first["id"]] == [sid]
+    results = compete(
+        lambda g: order("api", g), lambda g: order("second", g),
+        "duplicate order creation", ('first backend created', 'second backend created'),
+        lambda left, right: left[0] == 201,
+    )
+    assert sorted(status for status, _ in results) == [200, 201]
+    item = results[0][1]
+    assert item == results[1][1]
+    assert item["status"] == "CREATED" and item["amount_cents"] == 8000
+    wallet.orders[item["id"]] = "CREATED"
+    check_mixed(wallet, 0)
+    assert wallet.db.execute("SELECT id FROM orders WHERE request_key=%s", (key,)).fetchall() == [(item["id"],)]
+    assert wallet.db.execute("SELECT id::text FROM topups WHERE request_key=%s", (key,)).fetchall() == [(first["id"],)]

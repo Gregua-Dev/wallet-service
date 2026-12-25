@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,8 @@ import sys
 
 import psycopg
 import pytest
+import httpx
+import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +69,28 @@ volumes:""" + volumes
         compose("restart", "-t", "5", "wallet-service")
         start()
 
+    @contextmanager
+    def outage(service):
+        assert service in ("db", "mock-stripe")
+        compose("stop", "-t", "5", service)
+        try:
+            yield
+        finally:
+            compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "60", service)
+            if service == "db":
+                db_options["port"] = address("db", 5432)
+            else:
+                urls["mock"] = f"http://127.0.0.1:{address('mock-stripe', 8090)}"
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        httpx.get(urls["mock"] + "/operator", timeout=1, trust_env=False).raise_for_status()
+                        break
+                    except httpx.TransportError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+
     compose("config", "-q")
     urls = {}
     try:
@@ -77,8 +102,7 @@ volumes:""" + volumes
                           dbname="wallet_e2e", user="e2e", password=env["POSTGRES_PASSWORD"],
                           connect_timeout=5, autocommit=True,
                           options="-c statement_timeout=6000")
-        with psycopg.connect(**db_options) as db:
-            yield db, urls, restart, db_options
+        yield db_options, urls, restart, outage
     finally:
         failed = sys.exc_info()[0] is not None or request.session.testsfailed
         try:
@@ -91,5 +115,20 @@ volumes:""" + volumes
 
 @pytest.fixture
 def observer(stack):
-    with psycopg.connect(**stack[3]) as connection:
+    with psycopg.connect(**stack[0]) as connection:
         yield connection
+
+
+@pytest.fixture(scope="session")
+def outcomes(pytestconfig):
+    pytestconfig.wallet_outcomes = {}
+    return pytestconfig.wallet_outcomes
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    counts = getattr(config, "wallet_outcomes", {})
+    if counts:
+        terminalreporter.section("Concurrent HTTP outcomes (barrier starts only)")
+        for scenario, totals in counts.items():
+            distribution = ", ".join(f"{key}={value}" for key, value in totals.items())
+            terminalreporter.write_line(f"{scenario} (n={sum(totals.values())}): {distribution}")

@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:17.12-bookworm
+    environment:
+      POSTGRES_USER: load
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: wallet_load
+    ports: ["127.0.0.1::5432"]
+    volumes: ["data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U load -d postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+  wallet-service:
+    build: ../..
+    environment:
+      DEMO_TOKEN_1: one
+      DEMO_TOKEN_2: two
+      WEBHOOK_SECRET: load_only
+      MOCK_PUBLIC_URL: http://localhost:8090
+      CHECKOUT_HOST: http://mock-stripe:8090
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: wallet_load
+      PGUSER: load
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+    ports: ["127.0.0.1::8080"]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8080/health/ready"]
+      interval: 2s
+      timeout: 4s
+      retries: 10
+volumes:
+  data:

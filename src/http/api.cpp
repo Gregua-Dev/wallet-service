@@ -6,6 +6,8 @@
 #include <regex>
 #include <drogon/HttpClient.h>
 #include <cstdlib>
+#include <optional>
+#include <poll.h>
 
 namespace {
 using namespace drogon;
@@ -51,6 +53,22 @@ HttpResponsePtr error(HttpStatusCode status, const char *code) {
     return response;
 }
 
+// One cache per queue thread, shared by every operation type on that thread.
+// Transactions are scoped to a single operation and never leave the worker.
+thread_local std::optional<pqxx::connection> workerDb;
+
+pqxx::connection &workerConnection() {
+    if (workerDb && workerDb->is_open()) {
+        // A server shutdown can leave a FIN or FATAL pending on an idle socket.
+        // We don't use LISTEN, so discard unsolicited input before starting work.
+        pollfd socket{workerDb->sock(), POLLIN, 0};
+        if (socket.fd >= 0 && ::poll(&socket, 1, 0) == 0) {
+            return *workerDb;
+        }
+    }
+    return workerDb.emplace("application_name=wallet-worker connect_timeout=2 options='-c statement_timeout=5000'");
+}
+
 template<class Operation>
 void databaseTask(ApiWorkers &workers, Reply reply, Operation operation) {
     if (!workers.slots.try_acquire()) {
@@ -60,17 +78,20 @@ void databaseTask(ApiWorkers &workers, Reply reply, Operation operation) {
     workers.queue.runTaskInQueue([&workers, reply = std::move(reply), operation] {
         HttpResponsePtr response;
         try {
-            pqxx::connection db{"connect_timeout=2 options='-c statement_timeout=5000'"};
-            response = operation(db);
+            // Never replay the operation: a disconnect may follow a committed write.
+            response = operation(workerConnection());
         } catch (const pqxx::in_doubt_error &) {
+            workerDb.reset();
             response = error(k503ServiceUnavailable, "COMMIT_UNKNOWN_RECHECK_WALLET");
         } catch (const pqxx::broken_connection &) {
+            workerDb.reset();
             response = error(k503ServiceUnavailable, "DB_UNAVAILABLE_RECHECK_WALLET");
         } catch (const pqxx::unique_violation &) {
             response = error(k409Conflict, "LEDGER_CONFLICT_RECHECK_WALLET");
         } catch (const std::overflow_error &) {
             response = error(k409Conflict, "BALANCE_OVERFLOW");
         } catch (const std::exception &) {
+            workerDb.reset();
             response = error(k500InternalServerError, "OPERATION_FAILED");
         }
         workers.slots.release();
