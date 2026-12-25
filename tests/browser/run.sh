@@ -17,6 +17,9 @@ cleanup() {
 }
 trap cleanup EXIT
 sh scripts/db_init.sh --seed
+# Adjacent order IDs that would collapse to the same JavaScript Number.
+docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -c 'ALTER TABLE orders ALTER COLUMN id RESTART WITH 9007199254740992'
 docker compose up -d mock-stripe
 docker compose up -d --build --wait wallet-service
 export WALLET_URL="http://$(docker compose port wallet-service 8080)"

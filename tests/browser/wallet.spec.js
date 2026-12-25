@@ -44,16 +44,18 @@ test('Checkout, operator, purchase and refund across independent sessions', asyn
 
   const orders = page.locator('#orders li');
   await expect(orders).toHaveCount(3);
-  const existing = await orders.allTextContents();
-  await page.locator('[data-product="standard"]').click();
+  const first = 'Заказ №9007199254740992';
+  const title = 'Заказ №9007199254740993';
+  const standard = page.locator('[data-product="standard"]');
+  await standard.click();
   await expect(orders).toHaveCount(4);
-  const titles = await orders.allTextContents();
-  const title = titles.find(value => !existing.includes(value))?.match(/^Заказ №[0-9]+/)?.[0];
-  expect(title).toMatch(/^Заказ №[0-9]+$/);
+  await standard.click();
+  await expect(orders).toHaveCount(5);
   const order = tab => tab.locator('#orders li').filter({ hasText: title });
   await expect(order(page)).toContainText('CREATED');
   await order(page).getByText('Оплатить').click();
   await expect(order(page)).toContainText('PAID');
+  await expect(orders.filter({ hasText: first })).toContainText('CREATED');
   await expect(page.locator('#balance')).toHaveText('$20.00');
 
   await peer.locator('#refresh').click();
@@ -93,4 +95,63 @@ test.describe('Mobile wallet', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await operator.close();
   });
+});
+
+test('retry survives reload only for the initiating session', async ({ page }) => {
+  await page.goto('/');
+  const signIn = async token => {
+    await page.locator('#token').fill(token);
+    await page.getByRole('button', { name: 'Войти' }).click();
+    await expect(page.locator('#dashboard')).toBeVisible();
+  };
+  await signIn(process.env.DEMO_TOKEN_1);
+  const retry = page.getByRole('button', { name: 'Повторить' });
+  const create = page.locator('[data-product="mini"]');
+  const keys = [];
+  // Commit on the real backend but lose the first response.
+  await page.route('**/api/orders', async route => {
+    keys.push(route.request().headers()['idempotency-key']);
+    const response = await route.fetch();
+    if (keys.length === 1) await route.abort();
+    else await route.fulfill({ response });
+  });
+  const orders = page.locator('#orders li');
+  const before = await orders.count();
+  await create.click();
+  await expect(retry).toBeVisible();
+  await page.reload();
+  await retry.click();
+  await expect(create).toBeEnabled();
+  expect(keys).toEqual([expect.any(String), keys[0]]);
+  await expect(orders).toHaveCount(before + 1);
+
+  await page.unroute('**/api/orders');
+  await page.route('**/api/orders', route => route.abort());
+  await create.click();
+  await expect(retry).toBeVisible();
+  const saved = await page.evaluate(() => sessionStorage.getItem('walletRetry'));
+  expect(saved).toBeTruthy();
+  expect(saved).not.toContain(process.env.DEMO_TOKEN_1);
+  await page.evaluate(() => {
+    sessionStorage.removeItem('walletToken');
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await expect(page.locator('#login')).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  await signIn(process.env.DEMO_TOKEN_2);
+  // A stale record from the previous owner must also be rejected on reload.
+  await page.evaluate(record => sessionStorage.setItem('walletRetry', record), saved);
+  await page.reload();
+  await expect(create).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('walletRetry'))).toBeNull();
+
+  await create.click();
+  await expect(retry).toBeVisible();
+  await page.route('**/api/wallet?*', route => route.fulfill({ status: 401, json: { code: 'UNAUTHORIZED' } }));
+  await page.reload();
+  await expect(page.locator('#login')).toBeVisible();
+  await expect(retry).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem('walletToken'))).toBeNull();
+  expect(await page.evaluate(() => sessionStorage.getItem('walletRetry'))).toBeNull();
 });

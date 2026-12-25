@@ -336,8 +336,9 @@ void registerApi(ApiWorkers &workers) {
     drogon::app().registerHandler("/api/wallet",
         [&workers, sessions](const HttpRequestPtr &request, Reply &&reply) {
             dispatch(workers, sessions, request, std::move(reply),
-                [exactMoney = request->getParameter("money") == "string"](pqxx::connection &db, UserId user) {
-                    auto snapshot = WalletService::snapshot(db, user, exactMoney);
+                [exactMoney = request->getParameter("money") == "string",
+                 stringIds = request->getParameter("ids") == "string"](pqxx::connection &db, UserId user) {
+                    auto snapshot = WalletService::snapshot(db, user, exactMoney, stringIds);
                     return snapshot ? json(k200OK, std::move(*snapshot))
                                     : error(k404NotFound, "WALLET_NOT_FOUND");
                 });

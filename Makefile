@@ -12,7 +12,7 @@ docker:
 	docker build -t wallet-service:verify .
 
 integration:
-	python3 -m pytest -q tests/test_audit.py
+	python3 -m pytest -q tests/test_audit.py tests/test_readiness.py
 	sh tests/api.sh
 	sh tests/webhook.sh
 

@@ -61,6 +61,16 @@ check(101, "cancel", 409, "ORDER_NOT_PAID", "CREATED", 10000)
 assert snapshot() == initial
 check(101, "pay", 200, "PAID", "PAID", 2000)
 paid = snapshot()
+for query in ["wallet", "wallet?money=string", "wallet?ids=string", "wallet?money=string&ids=string"]:
+    status, data = request(query)
+    assert status == 200
+    assert type(data["balance_cents"]) is (str if "money=string" in query else int)
+    for group, field in [("orders", "id"), ("ledger", "id"), ("ledger", "order_id")]:
+        expected = [entry[field] for entry in paid[group]]
+        if "ids=string" in query:
+            expected = [str(value) if value is not None else None for value in expected]
+        assert [entry[field] for entry in data[group]] == expected
+    assert data["topups"][0]["id"] == paid["topups"][0]["id"]
 check(101, "pay", 200, "ALREADY_PAID", "PAID", 2000)
 check(102, "pay", 409, "INSUFFICIENT_FUNDS", "CREATED", 2000)
 assert snapshot() == paid

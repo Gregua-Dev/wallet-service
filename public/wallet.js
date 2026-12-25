@@ -9,8 +9,10 @@ function money(value) {
   return (cents < 0n ? '-$' : '$') + dollars.format(absolute / 100n) + '.' + fraction;
 }
 const date = new Intl.DateTimeFormat('ru', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
-let token = sessionStorage.getItem('walletToken');
-let retry = JSON.parse(sessionStorage.getItem('walletRetry'));
+let token = '';
+let retry = null;
+let owner = '';
+let generation = 0;
 let busy = false;
 let syncing = false;
 let pending = false;
@@ -102,39 +104,78 @@ function reason(error) {
   return error.status ? error.message : 'Нет ответа от сервера';
 }
 
+function clearRetry() {
+  retry = null;
+  operationError = '';
+  sessionStorage.removeItem('walletRetry');
+}
+
+function resetSession() {
+  generation++;
+  token = '';
+  owner = '';
+  busy = syncing = pending = false;
+  snapshotError = '';
+  sessionStorage.removeItem('walletToken');
+  clearRetry();
+  $('dashboard').hidden = $('account').hidden = true;
+  $('login').hidden = false;
+  feedback();
+}
+
+async function restoreRetry() {
+  // Compare sessions without storing another copy of the bearer token.
+  const current = generation;
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  if (current !== generation) return;
+  owner = btoa(String.fromCharCode(...new Uint8Array(bytes)));
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem('walletRetry'));
+  } catch {
+    // Drop corrupt or legacy records without a verified owner.
+  }
+  if (saved?.owner !== owner || !saved.operation?.path) {
+    clearRetry();
+    return;
+  }
+  retry = saved.operation;
+  operationError = 'Проверьте результат прерванной операции.';
+}
+
 async function refresh() {
   if (!token || syncing || busy) return;
+  const current = generation;
   syncing = true;
   feedback();
   try {
-    const snapshot = await api('wallet?money=string');
+    if (!owner) await restoreRetry();
+    if (current !== generation) return;
+    const snapshot = await api('wallet?money=string&ids=string');
+    if (current !== generation) return;
     sessionStorage.setItem('walletToken', token);
     snapshotError = '';
     render(snapshot);
   } catch (error) {
+    if (current !== generation) return;
+    if (error.status === 401) resetSession();
     snapshotError = reason(error);
-    if (error.status === 401) {
-      sessionStorage.removeItem('walletToken');
-      sessionStorage.removeItem('walletRetry');
-      retry = null;
-      operationError = '';
-      pending = false;
-      $('account').hidden = true;
-      token = '';
-      $('dashboard').hidden = true;
-      $('login').hidden = false;
-    }
   } finally {
-    syncing = false;
+    if (current === generation) syncing = false;
     feedback();
   }
 }
 
 async function execute(operation) {
   if (busy || syncing || (retry && retry !== operation)) return;
+  if (!owner || sessionStorage.getItem('walletToken') !== token) {
+    resetSession();
+    return;
+  }
+  const current = generation;
   busy = true;
   operationError = '';
-  sessionStorage.setItem('walletRetry', JSON.stringify(operation));
+  sessionStorage.setItem('walletRetry', JSON.stringify({owner, operation}));
   feedback();
   try {
     const options = {method: 'POST'};
@@ -144,22 +185,25 @@ async function execute(operation) {
         ? {product_id:operation.product} : {amount_cents:operation.cents});
     }
     const result = await api(operation.path, options);
+    if (current !== generation) return;
     if (operation.key && result.status === 'PENDING' && result.checkout_url) {
-      sessionStorage.removeItem('walletRetry');
-      retry = null;
+      clearRetry();
       location.assign(result.checkout_url);
       return;
     }
     if (result.code?.startsWith('ALREADY_')) operationError = result.code;
     retry = null;
   } catch (error) {
+    if (current !== generation) return;
     operationError = reason(error);
     retry = !error.status || error.status >= 500 ? operation : null;
   } finally {
-    if (!retry) sessionStorage.removeItem('walletRetry');
-    busy = false;
-    await refresh();
-    feedback();
+    if (current === generation) {
+      if (!retry) sessionStorage.removeItem('walletRetry');
+      busy = false;
+      await refresh();
+      feedback();
+    }
   }
 }
 
@@ -181,28 +225,30 @@ $('deposit').onsubmit = event => {
 
 $('login').onsubmit = event => {
   event.preventDefault();
+  resetSession();
   token = $('token').value.trim();
   $('token').value = '';
   refresh();
 };
 $('logout').onclick = () => {
-  sessionStorage.removeItem('walletToken');
-  sessionStorage.removeItem('walletRetry');
+  resetSession();
   location.reload();
 };
 $('refresh').onclick = refresh;
-$('login').hidden = !!token;
-$('account').hidden = !token;
-if (retry) operationError = 'Проверьте результат прерванной операции.';
 window.addEventListener('pageshow', () => {
-  token = sessionStorage.getItem('walletToken');
-  if (!token) {
-    $('dashboard').hidden = true;
-    $('account').hidden = true;
-    $('login').hidden = false;
+  const savedToken = sessionStorage.getItem('walletToken');
+  if (!savedToken) {
+    resetSession();
     return;
   }
-  retry = JSON.parse(sessionStorage.getItem('walletRetry'));
+  generation++;
+  token = savedToken;
+  owner = '';
+  retry = null;
+  operationError = '';
+  busy = syncing = pending = false;
+  $('dashboard').hidden = $('login').hidden = true;
+  $('account').hidden = false;
   refresh();
 });
 document.addEventListener('visibilitychange', () => {
