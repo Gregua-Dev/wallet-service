@@ -317,3 +317,18 @@ redeliver повторяет исходное тело, duplicate создаёт
 Скрипт создаёт отдельный Compose-проект со случайными портами, запускает HTTP-проверки,
 перезапускает сервисы и PostgreSQL, выполняет tests/webhook.sql и удаляет тестовые volumes.
 Тест tests/checkout.py при отдельном запуске зачисляет 1250 демо-центов первому пользователю.
+
+## Проверки и нагрузка
+
+Для `make verify` нужны C++20, Docker Compose v2, curl, Python 3 с pip и pytest.
+Задайте POSTGRES_USER, POSTGRES_DB и POSTGRES_PASSWORD в окружении
+или в локальном .env по образцу .env.example. Команда последовательно запускает
+`make unit`, `make docker`, `make integration` и `make e2e`.
+Интеграционные проверки используют отдельные проекты Compose с временными томами.
+
+На GitHub откройте Actions → Wallet load → Run workflow для полного
+[нагрузочного прогона](tests/load/README.md). Сводка появится в Summary запуска.
+Исторические результаты Docker Desktop доступны отдельно:
+[основной прогон](docs/benchmarks/summary.md),
+[повторные замеры](docs/benchmarks/repeat/summary.md),
+[сравнение подключений A/B](docs/benchmarks/workers/summary.md).

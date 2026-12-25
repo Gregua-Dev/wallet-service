@@ -12,6 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 sh scripts/db_init.sh --seed
+docker compose exec -T db sh -c 'exec psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < tests/constraints.sql
 docker compose up -d --build --wait
 export TEST_URL="http://$(docker compose port wallet-service 8080)"
 export MOCK_URL="http://$(docker compose port mock-stripe 8090)"
